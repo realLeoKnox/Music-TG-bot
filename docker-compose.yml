@@ -1,0 +1,26 @@
+services:
+  music-tg-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: music-tg-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - CACHE_DIR=/app/cache
+      - PERSISTENT_DIR=/app/storage/music
+      - ALLOWED_USERS_FILE=/app/data/allowed_users.json
+      - RUNTIME_CONFIG_FILE=/app/data/runtime_config.json
+    volumes:
+      - ./data:/app/data
+      - ./cache:/app/cache
+      - ./storage:/app/storage
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

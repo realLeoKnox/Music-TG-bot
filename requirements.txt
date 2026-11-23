@@ -1,0 +1,4 @@
+python-telegram-bot[job-queue]>=21.0
+yt-dlp
+PySocks>=1.7.1
+httpx[socks]>=0.27.0

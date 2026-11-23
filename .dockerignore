@@ -1,0 +1,14 @@
+.git/
+.gitignore
+.venv/
+__pycache__/
+*.pyc
+.env
+runtime_config.json
+allowed_users.json
+cache/
+storage/
+data/
+.DS_Store
+README.md
+run.sh
