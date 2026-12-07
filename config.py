@@ -14,6 +14,11 @@ ROUTE_MODES = {
     "direct_only": "仅本机直连",
 }
 
+TEXT_TRIGGER_MODES = {
+    "search": "搜索列表（选歌与切源）",
+    "music": "一键直达（直接发送）",
+}
+
 SOURCE_LABELS = {
     "yt": "YouTube",
     "bili": "Bilibili",
@@ -152,9 +157,14 @@ class RuntimeConfig:
             if s.strip().lower() in SOURCE_LABELS
         ] or list(DEFAULT_SOURCE_ORDER)
 
+        env_trigger = _get_env("TEXT_TRIGGER_MODE", "search").lower()
+        if env_trigger not in TEXT_TRIGGER_MODES:
+            env_trigger = "search"
+
         self.proxy_url: str | None = env_proxy
         self.route_mode: str = env_mode
         self.source_order: list[str] = env_sources
+        self.text_trigger_mode: str = env_trigger
         self._load_persisted()
 
     def _load_persisted(self) -> None:
@@ -178,6 +188,8 @@ class RuntimeConfig:
                     cleaned.append(s)
             if cleaned:
                 self.source_order = cleaned
+        if data.get("text_trigger_mode") in TEXT_TRIGGER_MODES:
+            self.text_trigger_mode = data["text_trigger_mode"]
 
     def save(self) -> None:
         _atomic_write_json(
@@ -186,6 +198,7 @@ class RuntimeConfig:
                 "proxy_url": self.proxy_url,
                 "route_mode": self.route_mode,
                 "source_order": self.source_order,
+                "text_trigger_mode": self.text_trigger_mode,
             },
         )
 
@@ -212,11 +225,21 @@ class RuntimeConfig:
         self.save()
         return self.source_order
 
+    def set_text_trigger_mode(self, mode: str) -> str:
+        if mode not in TEXT_TRIGGER_MODES:
+            raise ValueError(f"无效的文本触发模式：{mode}")
+        self.text_trigger_mode = mode
+        self.save()
+        return self.text_trigger_mode
+
     def masked_proxy(self) -> str:
         return mask_proxy_url(self.proxy_url)
 
     def route_mode_label(self) -> str:
         return ROUTE_MODES.get(self.route_mode, self.route_mode)
+
+    def text_trigger_mode_label(self) -> str:
+        return TEXT_TRIGGER_MODES.get(self.text_trigger_mode, self.text_trigger_mode)
 
 
 runtime_config = RuntimeConfig()

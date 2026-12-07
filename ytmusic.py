@@ -2,14 +2,15 @@ import asyncio
 import html
 import logging
 import os
+import re
 import secrets
 import time
 from collections import OrderedDict
 from functools import wraps
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatType, MessageEntityType, ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -29,6 +30,7 @@ from config import (
     ROUTE_MODES,
     SOURCE_LABELS,
     SOURCE_PRESETS,
+    TEXT_TRIGGER_MODES,
     TG_API_PROXY,
     TG_MAX_UPLOAD_MB,
     load_allowed_users,
@@ -201,6 +203,7 @@ def build_admin_panel() -> tuple[str, InlineKeyboardMarkup]:
         f"🛰 <b>当前代理</b>：<code>{html.escape(runtime_config.masked_proxy())}</code>\n"
         f"🔀 <b>路由策略</b>：<code>{html.escape(runtime_config.route_mode_label())}</code>\n"
         f"🎯 <b>音乐源顺序</b>：<code>{html.escape(source_chain)}</code>\n"
+        f"💬 <b>私聊/@触发</b>：<code>{html.escape(runtime_config.text_trigger_mode_label())}</code>\n"
         f"🩺 <b>最近检测</b>：{html.escape(route_health.last_check_summary)}\n\n"
         f"👥 <b>当前授权列表</b> ({len(ALLOWED_USERS)}人/群组)：\n"
         f"<code>{allowed_list_str}</code>\n\n"
@@ -220,6 +223,9 @@ def build_admin_panel() -> tuple[str, InlineKeyboardMarkup]:
         ],
         [
             InlineKeyboardButton("🎯 备用源顺序", callback_data="admin|source_menu"),
+            InlineKeyboardButton("💬 触发模式", callback_data="admin|trigger_toggle"),
+        ],
+        [
             InlineKeyboardButton("🔄 刷新面板", callback_data="admin|panel"),
         ],
     ]
@@ -346,15 +352,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.effective_message:
         return
     source_chain = " → ".join(SOURCE_LABELS[s] for s in runtime_config.source_order)
+    bot_username = getattr(context.bot, "username", None) or "Bot"
     menu_text = (
         "🎵 <b>欢迎使用多源点歌宝</b> 🎵\n\n"
+        "<b>快捷点歌方式：</b>\n"
+        "💬 <b>私聊</b>：直接发送歌曲名即可触发（无需输命令）\n"
+        f"👥 <b>群聊</b>：直接 <code>@{html.escape(bot_username)} 歌曲名</code> 即可触发\n"
+        f"（当前触发行为：<code>{html.escape(runtime_config.text_trigger_mode_label())}</code>）\n\n"
         "<b>常用命令：</b>\n"
         "▶️ <code>/music 歌曲名</code> - <b>⚡️一键点歌</b>\n"
         "🔍 <code>/search 歌曲名</code> - 搜索列表点歌（支持切换平台）\n"
         "💾 <code>/download 歌曲名</code> - 持久化存入服务器（需授权）\n"
         "⚙️ <code>/admin</code> - 管理面板（代理配置、连通检测、路由与授权）\n\n"
         f"🎯 <b>默认源优先级</b>：<code>{html.escape(source_chain)}</code>\n"
-        "💡 <b>指定平台示例</b>：<code>/music bili:稻香</code>、<code>/search sc:faded</code>、<code>/music yt:稻香</code>"
+        "💡 <b>指定平台示例</b>：<code>bili:稻香</code>、<code>sc:faded</code>、<code>yt:稻香</code>"
     )
     await update.effective_message.reply_text(menu_text, parse_mode=ParseMode.HTML)
 
@@ -456,22 +467,90 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
-async def handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """处理管理员点击“设置代理”后的交互式文本输入。"""
+def _remove_utf16_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """按 Telegram UTF-16 code unit 偏移安全移除指定片段（兼容 emoji 等非 BMP 字符）。"""
+    if not spans:
+        return text
+    raw = text.encode("utf-16-le")
+    for offset, length in sorted(spans, key=lambda x: x[0], reverse=True):
+        start_b = max(0, offset * 2)
+        end_b = min(len(raw), (offset + length) * 2)
+        raw = raw[:start_b] + raw[end_b:]
+    return raw.decode("utf-16-le", errors="ignore")
+
+
+def _extract_text_trigger_query(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> tuple[bool, str]:
+    """
+    判断纯文本消息是否应触发点歌：
+    - 私聊：任意非命令文本直接触发（若顺手带了 @bot 也会自动剥离）
+    - 群聊/超级群：仅当消息显式 @ 了当前 Bot 时触发
+    返回: (是否触发, 清理后的歌曲查询词)
+    """
+    message = update.effective_message
+    chat = update.effective_chat
+    if not message or not chat or not message.text:
+        return False, ""
+
+    text = message.text
+    bot_username = (getattr(context.bot, "username", None) or "").strip()
+    bot_id = getattr(context.bot, "id", None)
+    mention_spans: list[tuple[int, int]] = []
+    mentioned_bot = False
+
+    for entity in message.entities or ():
+        if entity.type == MessageEntityType.MENTION and bot_username:
+            ent_text = message.parse_entity(entity)
+            if ent_text.lower() == f"@{bot_username.lower()}":
+                mentioned_bot = True
+                mention_spans.append((entity.offset, entity.length))
+        elif entity.type == MessageEntityType.TEXT_MENTION and entity.user and bot_id is not None:
+            if entity.user.id == bot_id:
+                mentioned_bot = True
+                mention_spans.append((entity.offset, entity.length))
+
+    # 兜底：若测试或客户端未附带 entities，则按 @bot_username 匹配
+    if not mentioned_bot and bot_username:
+        if re.search(rf"(?i)(?<!\S)@{re.escape(bot_username)}(?!\w)", text):
+            mentioned_bot = True
+
+    if chat.type == ChatType.PRIVATE:
+        cleaned = _remove_utf16_spans(text, mention_spans)
+        if bot_username:
+            cleaned = re.sub(rf"(?i)(?<!\S)@{re.escape(bot_username)}(?!\w)", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return True, cleaned
+
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        if not mentioned_bot:
+            return False, ""
+        cleaned = _remove_utf16_spans(text, mention_spans)
+        if bot_username:
+            cleaned = re.sub(rf"(?i)(?<!\S)@{re.escape(bot_username)}(?!\w)", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return True, cleaned
+
+    return False, ""
+
+
+async def _consume_admin_proxy_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """处理管理员点击“设置代理”后的交互式文本输入；若消费了消息返回 True。"""
     if not update.effective_user or not update.effective_message or not update.effective_chat:
-        return
+        return False
     uid = update.effective_user.id
     state = _ADMIN_INPUT_STATE.get(uid)
     if not state or not is_admin(update):
-        return
+        return False
 
     # 仅处理等待代理输入且未超时的状态（5 分钟）
     if time.time() - state["ts"] > 300:
         _ADMIN_INPUT_STATE.pop(uid, None)
-        return
+        return False
 
     if state.get("action") != "await_proxy":
-        return
+        return False
 
     raw_text = (update.effective_message.text or "").strip()
     _ADMIN_INPUT_STATE.pop(uid, None)
@@ -484,7 +563,7 @@ async def handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT_
 
     if raw_text.lower() in {"cancel", "取消"}:
         await context.bot.send_message(chat_id=update.effective_chat.id, text="已取消代理设置。")
-        return
+        return True
 
     status_msg = await context.bot.send_message(
         chat_id=update.effective_chat.id,
@@ -511,19 +590,60 @@ async def handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT_
                 ]
             ),
         )
+    return True
 
 
-@check_optional_permission
-async def music_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_message or not update.effective_chat:
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """统一处理非命令纯文本：优先管理员代理输入，其次私聊直发或群聊 @Bot 点歌。"""
+    if await _consume_admin_proxy_input(update, context):
         return
 
-    raw_query = " ".join(context.args or []).strip()
-    if not raw_query:
+    triggered, raw_query = _extract_text_trigger_query(update, context)
+    if not triggered or not update.effective_message or not update.effective_chat:
+        return
+
+    if REQUIRE_AUTH_FOR_ALL and not is_authorized(update):
         await update.effective_message.reply_text(
-            "⚠️ 请提供歌曲名称！例如：<code>/music 稻香</code> 或 <code>/music bili:稻香</code>",
-            parse_mode=ParseMode.HTML,
+            "🔒 抱歉，您没有权限使用此功能。如需授权，请联系管理员。"
         )
+        return
+
+    bot_username = getattr(context.bot, "username", None) or "Bot"
+    if not raw_query:
+        if update.effective_chat.type == ChatType.PRIVATE:
+            await update.effective_message.reply_text(
+                "🎵 请直接发送歌曲名，例如：<code>稻香</code> 或 <code>bili:稻香</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await update.effective_message.reply_text(
+                f"🎵 请在 @我 后面加上歌曲名，例如：<code>@{html.escape(bot_username)} 稻香</code> "
+                f"或 <code>@{html.escape(bot_username)} bili:稻香</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    # 避免私聊误粘贴长段文章触发搜歌
+    if len(raw_query) > 120 or "\n" in (update.effective_message.text or "").strip():
+        if update.effective_chat.type == ChatType.PRIVATE:
+            await update.effective_message.reply_text(
+                "💡 消息较长，已跳过自动点歌。如需搜索请发送简短歌名或使用 <code>/music 歌曲名</code>。",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    if runtime_config.text_trigger_mode == "music":
+        await _execute_music(update, context, raw_query)
+    else:
+        await _execute_search(update, context, raw_query, force_save=False)
+
+
+async def _execute_music(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_query: str,
+) -> None:
+    if not update.effective_message or not update.effective_chat:
         return
 
     msg = await update.effective_message.reply_text(f"🔍 正在搜索歌曲: {raw_query} ...")
@@ -556,6 +676,22 @@ async def music_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         err_msg = sanitize_error(exc)
         logger.error("一键点歌下载/发送失败 (%s): %s", best_track.url, err_msg)
         await msg.edit_text(f"❌ 发生错误：{err_msg}")
+
+
+@check_optional_permission
+async def music_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_message:
+        return
+
+    raw_query = " ".join(context.args or []).strip()
+    if not raw_query:
+        await update.effective_message.reply_text(
+            "⚠️ 请提供歌曲名称！例如：<code>/music 稻香</code> 或 <code>/music bili:稻香</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await _execute_music(update, context, raw_query)
 
 
 def _render_search_results(
@@ -608,21 +744,13 @@ def _render_search_results(
     return "\n".join(lines), InlineKeyboardMarkup(keyboard)
 
 
-async def process_search_and_respond(
+async def _execute_search(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
+    raw_query: str,
     force_save: bool,
 ) -> None:
     if not update.effective_message:
-        return
-
-    raw_query = " ".join(context.args or []).strip()
-    if not raw_query:
-        cmd_type = "/download" if force_save else "/search"
-        await update.effective_message.reply_text(
-            f"⚠️ 请提供歌曲名称！例如：<code>{cmd_type} 稻香</code> 或 <code>{cmd_type} bili:稻香</code>",
-            parse_mode=ParseMode.HTML,
-        )
         return
 
     _, clean_query = parse_source_query(raw_query)
@@ -644,6 +772,26 @@ async def process_search_and_respond(
         tracks, used_source, used_route, clean_query, force_save, notes
     )
     await msg.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def process_search_and_respond(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    force_save: bool,
+) -> None:
+    if not update.effective_message:
+        return
+
+    raw_query = " ".join(context.args or []).strip()
+    if not raw_query:
+        cmd_type = "/download" if force_save else "/search"
+        await update.effective_message.reply_text(
+            f"⚠️ 请提供歌曲名称！例如：<code>{cmd_type} 稻香</code> 或 <code>{cmd_type} bili:稻香</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await _execute_search(update, context, raw_query, force_save=force_save)
 
 
 @check_optional_permission
@@ -730,6 +878,18 @@ async def _handle_admin_callback(update: Update, parts: list[str]) -> None:
             return
         text, markup = build_source_order_menu()
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if sub == "trigger_toggle":
+        next_mode = "music" if runtime_config.text_trigger_mode == "search" else "search"
+        runtime_config.set_text_trigger_mode(next_mode)
+        text, markup = build_admin_panel()
+        await query.edit_message_text(
+            f"✅ 私聊/@直接触发模式已切换为：<code>{html.escape(runtime_config.text_trigger_mode_label())}</code>\n\n"
+            + text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
         return
 
     if sub == "proxy_prompt":
@@ -888,6 +1048,19 @@ async def on_post_init(application: Application) -> None:
         _FALLBACK_CLEANUP_TASK = asyncio.create_task(_fallback_cleanup_loop())
         logger.info("未检测到 JobQueue，已启用内置 asyncio 定时缓存清理任务。")
 
+    try:
+        await application.bot.set_my_commands(
+            [
+                BotCommand("music", "一键点歌（直接下载发送最匹配曲目）"),
+                BotCommand("search", "搜索曲目列表（支持选歌与切换平台）"),
+                BotCommand("download", "持久化下载到服务器（需授权）"),
+                BotCommand("admin", "管理员面板（代理、连通性、路由与触发模式）"),
+                BotCommand("start", "查看使用说明"),
+            ]
+        )
+    except Exception as exc:
+        logger.warning("注册命令菜单失败（不影响运行）: %s", sanitize_error(exc))
+
 
 async def on_post_shutdown(application: Application) -> None:
     global _FALLBACK_CLEANUP_TASK
@@ -924,16 +1097,17 @@ def main() -> None:
     # 按钮回调注册
     application.add_handler(CallbackQueryHandler(handle_callback))
 
-    # 管理员交互式代理输入监听（仅在等待输入状态下消费）
+    # 纯文本监听：优先消费管理员代理输入，其次支持私聊直发歌名与群聊 @Bot 歌名
     application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_text_input)
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message)
     )
 
     logger.info(
-        "多源点歌宝已启动 | 路由策略=%s | 代理=%s | 源优先级=%s",
+        "多源点歌宝已启动 | 路由策略=%s | 代理=%s | 源优先级=%s | 文本触发=%s",
         runtime_config.route_mode,
         runtime_config.masked_proxy(),
         ",".join(runtime_config.source_order),
+        runtime_config.text_trigger_mode,
     )
     application.run_polling()
 
